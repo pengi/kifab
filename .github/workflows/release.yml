@@ -1,0 +1,112 @@
+name: release
+
+# Builds the kifab .deb (amd64), installs and starts it on Ubuntu 22.04/24.04
+# and Debian 12/13, and attaches it to the GitHub release of the tag.
+# Triggers: a pushed tag v<version>, or a manual run. A manual run with
+# dry_run (the default) builds and tests only; a manual run on a tag with
+# dry_run off also releases. Runs on branches never release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and test only; do not create or change a release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Tag matches the package version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/kifab/__init__.py)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "[version error]: Mismatched tag $GITHUB_REF_NAME, package version $version" >&2; exit 1; }
+      - run: uv build --wheel --out-dir dist
+      # Builds in /opt/kifab, hence root; sudo drops PATH, which holds uv.
+      - run: sudo env "PATH=$PATH" packaging/deb/build-deb.sh dist/kifab-*.whl deb
+      - run: dpkg-deb --info deb/*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: deb/*.deb
+          if-no-files-found: error
+
+  deb-test:
+    needs: deb
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13"]
+    container: ${{ matrix.image }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+      # --no-install-recommends: proves Depends alone suffices, without
+      # libraries that the recommends of dependencies would bring in.
+      - run: apt-get update && apt-get install -y --no-install-recommends ./kifab_*.deb
+      - run: kifab --version
+      - run: kifab-gui --help
+      - name: Qt's X11 plugin finds all its libraries
+        run: |
+          plugin=$(echo /opt/kifab/venv/lib/python3.*/site-packages/PySide6/Qt/plugins/platforms/libqxcb.so)
+          ldd "$plugin"
+          if ldd "$plugin" | grep -q "not found"; then
+            echo "[dependency error]: Unresolved libraries for libqxcb.so" >&2
+            exit 1
+          fi
+      - run: apt-get install -y --no-install-recommends xvfb xauth
+      - name: A QApplication starts on X11 and quits
+        env:
+          QT_QPA_PLATFORM: xcb
+        run: |
+          xvfb-run -a /opt/kifab/venv/bin/python -c '
+          import sys
+          from PySide6.QtCore import QTimer
+          from PySide6.QtWidgets import QApplication
+          app = QApplication(sys.argv)
+          QTimer.singleShot(0, app.quit)
+          sys.exit(app.exec())
+          '
+      - name: Removing the package leaves nothing in /opt/kifab
+        run: |
+          apt-get purge -y kifab
+          if [ -e /opt/kifab ]; then
+            find /opt/kifab
+            echo "[cleanup error]: Leftover files in /opt/kifab" >&2
+            exit 1
+          fi
+
+  github-release:
+    needs: deb-test
+    if: github.ref_type == 'tag' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: deb
+      - name: Create the release if missing and attach the .deb
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --verify-tag
+          gh release upload "$TAG" deb/*.deb --clobber

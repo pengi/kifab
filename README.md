@@ -25,6 +25,15 @@ KiCad stays the editor. kifab takes care of everything around it:
 
 With the graphical interface: `pip install 'kifab[gui]'`.
 
+**Debian/Ubuntu** (amd64, Ubuntu 22.04+ or Debian 12+): download the `.deb` from
+[GitHub Releases](https://github.com/pengi/kifab/releases), then
+
+    sudo apt install ./kifab_<version>-1_amd64.deb
+
+The package includes the GUI and a menu entry and installs the X11 libraries Qt
+needs, so `kifab-gui --install-desktop` is not needed (a per-user launcher from it
+duplicates the menu entry; `kifab-gui --uninstall-desktop` removes it).
+
 `kifab bundle` needs `kicad-cli` (KiCad 10) on `PATH`, or `KIFAB_KICAD_CLI` set
 to the command to run.
 
